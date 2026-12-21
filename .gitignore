@@ -1,0 +1,45 @@
+# Build outputs & object files
+build/
+out/
+obj/
+Listings/
+Objects/
+Debug/
+Release/
+*.o
+*.obj
+*.d
+*.crf
+*.dep
+*.lst
+*.map
+*.axf
+*.elf
+*.bin
+*.hex
+*.srec
+*.htm
+*.lnp
+*.fed
+*.iex
+*.log
+
+# Keil MDK / MounRiver / Eclipse / VS Code local files
+*.uvguix.*
+*.uvopt
+*.scvd
+*.dbgconf
+*.bak
+.metadata/
+.settings/
+.vscode/
+.idea/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# OS clutter
+.DS_Store
+Thumbs.db
+desktop.ini
