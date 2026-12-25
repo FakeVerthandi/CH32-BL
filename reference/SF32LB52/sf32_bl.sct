@@ -1,0 +1,21 @@
+; SF32LB52x CH32-BL scatter file:
+;   - Flash Load Region: 0x10020000 (64 KiB, directly booted by factory ftab[4])
+;   - Execution: ONLY RESET vector table + scatter-loader stay in Flash;
+;     ALL BL code, rodata, data, bss, and stack execute from 0x20000000 SRAM!
+;   - Result: 0% XIP conflict when erasing/programming MPI1 SIP NOR Flash!
+
+LR_IROM1 0x10020000 0x00010000 {
+  ER_FLASH 0x10020000 0x00004000 {
+    sf32_startup.o (RESET, +First)
+    sf32_startup.o (+RO)
+    *(InRoot$$Sections)
+  }
+
+  RW_IRAM1 0x20000000 0x00038000 {
+    .ANY (+RO)
+    .ANY (+RW +ZI)
+  }
+
+  ARM_LIB_STACK 0x20040000 EMPTY -0x2000 {
+  }
+}

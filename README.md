@@ -16,32 +16,32 @@ CH32-BL 源于 CH592-LINK 硬件烧录器的开发实践。我们把烧录器的
 
 [![CH32-BL 公共核心架构。接收端写入 STAGING，启动核心通过平台端口管理 APP 的安装、备份和回滚，双 META 保存启动状态。](docs/assets/ch32-bl-architecture.png)](docs/assets/ch32-bl-architecture.png)
 
-[实测参数](#实测参数) · [快速上手](#快速上手) · [框架组成](#框架组成) · [平台约束与移植设计](docs/wch-arm-framework.md) · [GD32F303 双通道与实机验证](docs/gd32f303-dual-transport.md)
+[实测参数](#实测参数) · [快速上手](#快速上手) · [框架组成](#框架组成) · [平台约束与移植设计](docs/平台约束与移植设计.md) · [GD32F303 双通道与实机验证](docs/GD32F303双通道与实机验证.md) · [CH32H417 双核 OTA 与外置 Flash](docs/CH32H417双核OTA与外置Flash.md)
 
 ## 实测参数
 
-五套参考工程均通过 USB 下载固件，已验证流水线写入、逐字节读回、安装、试跑确认和失败回滚。三款 WCH 使用 USB HS，STM32F407 和 GD32F303 使用 USB FS。
+八套参考工程覆盖 RISC-V（含单核、双核异构与 T-Head E907）与 ARM Cortex-M4/M33，支持片内 Flash、片内 SIP / 外置 QSPI NOR，均已实机验证写入、逐字节读回与片内安装（单核平台完整验证试跑确认与失败回滚）。三款 WCH 使用 USB HS，STM32F407 与 CH32H417 使用 USB FS，GD32F303 同时支持 USB FS + UART，SF32LB52 与 BL618 通过板载 CH340 以 1 Mbps 串口完成全链路 OTA。
 
-| 项目 | CH32V307VCT6 | CH32V467WEU6 | CH585M | STM32F407VGT6 | GD32F303VET6 |
-|---|---:|---:|---:|---:|---:|
-| BL 占用 / 测试镜像（B） | 15,464 / 37,116 | 16,040 / 60,672 | 15,736 / 13,956 | 24,376 / 65,536 | 18,420 / 65,536 |
-| BL 时钟配置 | 144 MHz | 200 MHz | 62.4 MHz | 168 MHz | 120 MHz（IRC8M+IRC48M） |
-| 救援引脚 | PA0 | PA0 | PB22 | 未配置 | 未配置 |
-| BL 预留空间 | 32 KiB | 32 KiB | 32 KiB | 32 KiB | 32 KiB |
-| APP、STAGING、BACKUP 单槽容量 | 48 KiB | 128 KiB | 128 KiB | 64 KiB | 128 KiB |
-| META 擦除区 | 2 × 4 KiB | 2 × 4 KiB | 2 × 4 KiB | 2 × 16 KiB | 2 × 2 KiB |
-| STAGING 擦除粒度 | 4 KiB | 4 KiB | 4 KiB | 64 KiB | 4 KiB（2 × 2 KiB） |
-| 镜像 / META 标识 | `37AP` / `37AM` | `47AP` / `47AM` | `58AP` / `58AM` | `F4AP` / `F4AM` | `G3AP` / `G3AM` |
-| USB 速率 / Bulk 最大包 | HS / 512 B | HS / 512 B | HS / 512 B | FS / 64 B | FS / 64 B |
-| BL VID:PID | `FFFE:0308` | `FFFE:0468` | `FFFE:0586` | `FFFE:0408` | `FFFE:0303` |
-| ECHO 32 KiB（ms） | 6.5 | 5.89 | 11.02 | 51.0 | 58.72 |
-| ECHO（KiB/s） | 4,940.7 | 5,437.4 | 2,903.4 | 627.6 | 544.9 |
-| 全量 PIPE 写入（KiB/s） | 163.7 | 266.5 | 146.0 | 210.3 | 115.7 |
-| 严格读回（KiB/s） | 13,415.5 | 15,462.4–16,281.6 | 1,644.1 | 725.4 | 465.9–527.7 |
-| 全量升级，APP → BL → APP 上线 | 1.22 s | 1.28 s | 0.843 s | 测试 APP 无 USB | 测试 APP 无 USB |
-| 同版 / 跨版 SMART（s） | 0.85 / 0.92 | 0.79 / 1.16 | 0.727 / 0.801 | 未启用 | 0.177 / 0.270（`CRC_MAP` 至 REBOOT） |
+| 项目 | CH32V307VCT6 | CH32V467WEU6 | CH585M | CH32H417（双核） | STM32F407VGT6 | GD32F303VET6 | SF32LB52 | BL618（Ai-M61-32S） |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BL 占用 / 测试镜像（B） | 15,464 / 37,116 | 16,040 / 60,672 | 15,736 / 13,956 | 27,672 / 69,032+81,480 | 24,376 / 65,536 | 18,420 / 65,536 | 20,152 / 65,536 | 18,236（含头 22,336）/ 65,536 |
+| BL 时钟配置 | 144 MHz | 200 MHz | 62.4 MHz | 100 MHz（PLL 400 MHz） | 168 MHz | 120 MHz（IRC8M+IRC48M） | 144 MHz（MPI1 48 MHz） | 320 MHz（40 MHz XTAL） |
+| 救援引脚 | PA0 | PA0 | PB22 | PD2（SW4） | 未配置 | 未配置 | 未配置 | 未配置 |
+| BL 预留空间 | 32 KiB | 32 KiB | 32 KiB | 32 KiB（纯 Flash XIP） | 32 KiB | 32 KiB | 64 KiB（`0x10020000`） | 64 KiB（含 4 KiB Bootheader） |
+| APP、STAGING、BACKUP 单槽容量 | 48 KiB | 128 KiB | 128 KiB | V3F 128K + V5F 256K（外置暂存/备份） | 64 KiB | 128 KiB | 256 KiB | 256 KiB |
+| META 擦除区 | 2 × 4 KiB | 2 × 4 KiB | 2 × 4 KiB | 2 × 8 KiB（兼容 480K/960K） | 2 × 16 KiB | 2 × 2 KiB | 2 × 4 KiB | 2 × 4 KiB |
+| STAGING 擦除粒度 | 4 KiB | 4 KiB | 4 KiB | 4 KiB（SPI1 外置 NOR） | 64 KiB | 4 KiB（2 × 2 KiB） | 4 KiB（SIP QSPI NOR） | 4 KiB（QSPI NOR） |
+| 镜像 / META 标识 | `37AP` / `37AM` | `47AP` / `47AM` | `58AP` / `58AM` | `H417` / `OTAM`（76 B） | `F4AP` / `F4AM` | `G3AP` / `G3AM` | `S5AP` / `S5AM` | `B6AP` / `B6AM` |
+| 主传输链路 / 帧载荷 | USB HS / 512 B | USB HS / 512 B | USB HS / 512 B | USB FS / 64 B | USB FS / 64 B | USB FS + UART | UART 1 Mbps（CH340） | UART 1 Mbps（CH340） |
+| BL VID:PID | `FFFE:0308` | `FFFE:0468` | `FFFE:0586` | `FFFE:0417` | `FFFE:0408` | `FFFE:0303` | 串口（无原生 USB） | 串口（板载 CH340） |
+| ECHO 32 KiB（ms） | 6.5 | 5.89 | 11.02 | 210 | 51.0 | 58.72 | 456.3 | 458.7 |
+| ECHO（KiB/s） | 4,940.7 | 5,437.4 | 2,903.4 | 154.4 | 627.6 | 544.9 | 70.1 | 69.8 |
+| 全量写入（KiB/s） | 163.7 | 266.5 | 146.0 | 19.0–19.1（外置 NOR + 回读） | 210.3 | 115.7 | 55.9（CherryFlash 4 KiB 同步） | 75.0（Mask ROM SF_CTRL） |
+| 严格读回（KiB/s） | 13,415.5 | 15,462.4–16,281.6 | 1,644.1 | 逐字节回读 PASS | 725.4 | 465.9–527.7 | 75.7 | 75.7 |
+| 全量升级，APP → BL → APP 上线 | 1.22 s | 1.28 s | 0.843 s | V3F 3.54 s / V5F 4.18 s（含回读） | 测试 APP 无 USB | 测试 APP 无 USB | 测试 APP 确认后回 BL | 测试 APP 确认后回 BL |
+| 同版 / 跨版 SMART（s） | 0.85 / 0.92 | 0.79 / 1.16 | 0.727 / 0.801 | 未启用 | 未启用 | 0.177 / 0.270（`CRC_MAP` 至 REBOOT） | 0.066 / 0.247（`CRC_MAP` 至 REBOOT） | 0.064 / 0.215（`CRC_MAP` 至 REBOOT） |
 
-五个平台均使用 64 B 镜像头（位于 `APP_BASE + 0x200`）、两份 64 B META 记录，最多试跑 3 次。全量写速仅统计写入阶段。各平台测试镜像大小不同，升级总耗时不宜直接排名。CH32V467 从 BL 已连接到 APP 上线为 1.01 s，包含切入 BL 为 1.28 s。GD32F303 的 BL 占用 18,420 B 为 USB FS + USART0 双通道版的 Code + RO + RW（导出 `.bin` 含向量表对齐至 `0x200` 为 18,720 B）。
+八个平台均使用 64 B 镜像头（位于 `APP_BASE + 0x200`）与两份 Ping-Pong META 记录（单核平台 64 B，CH32H417 双核版 76 B），最多试跑 3 次。全量写速仅统计写入阶段（CH32H417 含外存逐字节回读）。各平台测试镜像大小不同，升级总耗时不宜直接横向排名。CH32V467 从已连接 BL 到 APP 上线为 1.01 s，包含切入 BL 为 1.28 s。
 
 ### STM32F407VGT6（立创·梁山派·天空星）
 
@@ -61,7 +61,7 @@ PIPE 的 **1.393 s** 截止到 BL 回复 `REBOOT`，不含重启后的安装和�
 
 ### GD32F303VET6（Cortex-M4F，2 KiB 均匀页，USB + UART 双通道）
 
-[GD32F303 参考实现](reference/GD32F303/) 使用 512 KiB Bank 0 Flash（均匀 2 KiB 物理页）、64 KiB SRAM，同时集成 PA11/PA12 片内 USBD（12 Mb/s）与 PA9/PA10 `USART0`（115200 8N1），[主入口 `bl_main.c`](reference/GD32F303/bl_main.c) 共 98 行。时钟采用 `IRC8M/2 × 30 = 120 MHz` 系统主频与 `IRC48M + CTC`（USB SOF 自动校准）提供 48 MHz USB 时钟，不依赖板载外部晶振频率。Keil ARMClang 6.22 构建的双通道 BL 占用 **18,420 B**（Code + RO + RW，导出 `.bin` 为 18,720 B，ZI 33,172 B）。
+[GD32F303 参考实现](reference/GD32F303/) 使用 512 KiB Bank 0 Flash（均匀 2 KiB 物理页）、64 KiB SRAM，同时集成 PA11/PA12 片内 USBD（12 Mb/s）与 PA9/PA10 `USART0`（115200 8N1），[主入口 `bl_main.c`](reference/GD32F303/bl_main.c) 共 98 行。时钟采用 `IRC8M/2 × 30 = 120 MHz` 系统主频与 `IRC48M + CTC`（USB SOF 自动校准）提供 48 MHz USB 时钟，不依赖板载外部晶振频率。Keil ARMClang 6.22 构建的双通道 BL 占用 **18,420 B**（18.0 KiB，静态 RAM 约 32.4 KiB）。
 
 [Flash 布局](reference/GD32F303/ota_meta.h) 为 BL 预留 32 KiB（`0x08000000`），APP（`0x08008000`）、STAGING（`0x08028000`）和 BACKUP（`0x08048000`）各 128 KiB，两份 META 分别位于 `0x0807E000` 和 `0x0807F000` 的独立 2 KiB 页。在 `0x08000200` 提供固定地址、纯栈式（零 `.bss` 依赖）的 BL API 表供 APP 确认试跑与切回 BL。
 
@@ -78,17 +78,57 @@ PIPE 的 **1.393 s** 截止到 BL 回复 `REBOOT`，不含重启后的安装和�
 | UART 115200 同版空口跳过（`v2 → v2`） | 16 / 16 | 0 B | **0.089 s** | 0 B 载荷，确认 2.502 s |
 | **USB → UART 跨通道接力续传（`v5`）** | 8 / 16 | USB 32 KiB + UART 32 KiB | USB 0.722 s + UART 10.014 s | USB 写前 8 块中断，UART 补后 8 块提交并双通道确认 |
 
-实机同样验证了 4 KiB 同步块、256 B 兼容页写、设备端 SMART 跳过、异常 APP 经 3 次 FWDGT（约 6.55 s/次）自动回滚（REBOOT 后 **21.965 s**）以及 USB / UART 手动 `ROLLBACK` 恢复（0.691 s / 2.516 s）。完整测试清单与数据见 [GD32F303 双通道与实机验证](docs/gd32f303-dual-transport.md)。
+实机同样支持 4 KiB 同步块、256 B 兼容页写、设备端 SMART 跳过、异常 APP 经 3 次 FWDGT（约 6.55 s/次）自动回滚（REBOOT 后 **21.965 s**）以及 USB / UART 手动 `ROLLBACK` 恢复（0.691 s / 2.516 s）。完整架构说明与性能数据见 [GD32F303 双通道与实机验证](docs/GD32F303双通道与实机验证.md)。
+
+### SF32LB52（Cortex-M33，MPI1 SIP QSPI NOR + CherryFlash，1 Mbps 串口 OTA）
+
+[SF32LB52 参考实现](reference/SF32LB52/) 直接复用公共 `bl_core.c`、`bl_crc32.c`、`bl_stage.c` 与 `uart_ota_server.c`，[主入口 `bl_main.c`](reference/SF32LB52/bl_main.c) 仅 32 行，面向**无原生 USB 引出、仅板载 CH340** 的开发板通过 `USART1`（`PA19=TXD / PA18=RXD`）以 **1,000,000 bps**（`48 MHz / 48` 精确整数分频）完成全链路 OTA。Flash 底层通过原生寄存器级 [MPI1 主机端口 `chry_spi_port_sf32lb52.c`](reference/SF32LB52/chry_spi_port_sf32lb52.c) 对接 **CherryFlash**（SFDP 动态探测 + 64 B FIFO 流式 256 B 页编程 + SFDP 自动配置 AHB XIP 读引擎），无需原厂静态 Flash 表与 DMA 驱动。Keil ARMClang 6.22 构建的 BL 占用 **20,152 B**（19.7 KiB，全量搬运至 SRAM 执行，静态 RAM 约 35.5 KiB）。
+
+[Flash 布局](reference/SF32LB52/ota_meta.h) 完整保留并写保护出厂 `ftab` 与二级引导（`0x10000000–0x1001FFFF`），将 CH32-BL 放在 `0x10020000`（64 KiB），APP（`0x10030000`）、STAGING（`0x10070000`）和 BACKUP（`0x100B0000`）各 256 KiB，两份 META 分别位于 `0x100F0000` 和 `0x100F1000`（各 4 KiB 扇区）。[分散加载脚本 `sf32_bl.sct`](reference/SF32LB52/sf32_bl.sct) 将全部 BL 代码、数据及 `VTOR` 搬运至 `0x20000000` SRAM 执行，彻底消除擦写片内 SIP QSPI NOR 时的 XIP 冲突。
+
+下表使用 64 KiB 封签镜像在 `1,000,000 bps` 实机测得，全程 0 错包 / 0 重传：
+
+| 场景（64 KiB，UART 1 Mbps + CherryFlash） | 跳过块 | 实际线上载荷 | 耗时 / 速率 | 说明 |
+|---|---:|---:|---:|---|
+| `ECHO` 32 KiB 链路自检 | — | 32,768 B | **456.3 ms**（**70.1 KiB/s**） | 8 KiB SRAM 无锁 SPSC 中断环形队列 |
+| 全量冷擦写 + 64 KiB 严格读回（`v1`） | 0 / 16 | 65,536 B | **2.052 s**（写 **55.9 KiB/s**，读回 **75.7 KiB/s**） | 64 KiB 整块擦 20.2 ms，0 差异；安装+自确认 2.137 s |
+| 跨版 `CRC_MAP` 空口差分（`v1 → v2`） | 14 / 16 | 8,192 B | **0.247 s**（等效 **259.3 KiB/s**） | 仅补传 2 块，自确认并备份 `v1` |
+| 同版 `CRC_MAP` 空口跳过（`v2 → v2`） | 16 / 16 | 0 B | **0.066 s**（等效 **972.2 KiB/s**） | 0 字节载荷直接提交 |
+| 传输中 `ABORT` + `CRC_MAP` 断点续传（`v3`） | 14 / 16 | 8,192 B | **0.213 s**（等效 **300.5 KiB/s**） | 第 2 块中断后仅补传剩余有效块并确认 |
+| 坏固件 3 次 `IWDT` 自动回滚（`bad → v3`） | — | — | **21.20 s**（REBOOT 后） | 3 次独立看门狗超时后自动恢复 `v3` 并自确认 |
+| 手动 `CMD_ROLLBACK` | — | — | 自动重启还原 | 从 `BACKUP` 恢复旧版并自确认 |
+
+### BL618（Ai-M61-32S / N8IR4，T-Head E907 320 MHz，1 Mbps 串口 OTA）
+
+[BL618 参考实现](reference/BL618/) 直接复用公共 `bl_core.c`、`bl_crc32.c`、`bl_stage.c` 与 `uart_ota_server.c`，[主入口 `bl_main.c`](reference/BL618/bl_main.c) 仅 29 行，以单级引导方式直挂 Bouffalo BootROM（无需 `boot2` 二级引导）。启动代码 [bl618_startup.S](reference/BL618/bl618_startup.S) 在完成 T-Head 扩展与 PMP 初始化后将全部 BL 代码与数据搬运至 OCRAM（`0x62FC0400`）执行，避免擦写片上 QSPI NOR 时的 XIP 冲突，通过板载 CH340（`UART0 GPIO21/22`，`40 MHz / 40 = 1,000,000 bps` 精确零误差分频）完成全链路 OTA。跨复位交接槽使用 Hibernate 保持 SRAM `HBN_RAM`（`0x20010F00`，魔数 `B6KP` + CRC32），避开 BootROM 占用的 `HBN_RSV0..3`；跳转 APP 前通过 `bflb_sf_ctrl_set_flash_image_offset(0, 0, ...)` 将 XIP 偏移归零，使 `0xA0010000` 与物理 Flash `0x010000` 精确对齐。RISC-V GCC（`rv32imac / ilp32`）构建的纯 BL 占用 **18,236 B**（含 4 KiB BootROM header 共 **22,336 B**）。
+
+[Flash 布局](reference/BL618/ota_meta.h) 占用前 840 KiB（兼容 4 MiB / 8 MiB 模组，实测 Ai-M61-32S N8IR4 为 8 MiB GD25Q64 + 4 MiB PSRAM）：CH32-BL 位于 `0xA0000000`（64 KiB，写保护 `< 0xA0010000`），APP（`0xA0010000`）、STAGING（`0xA0050000`）和 BACKUP（`0xA0090000`）各 256 KiB，两份 META 分别位于 `0xA00D0000` 和 `0xA00D1000`（各 4 KiB 扇区）。下表使用 64 KiB `B6AP` 封签镜像在 `1,000,000 bps` 实机测得，全程 0 错包 / 0 重传：
+
+| 场景（64 KiB，UART 1 Mbps） | 跳过块 | 实际线上载荷 | 耗时 / 速率 | 说明 |
+|---|---:|---:|---:|---|
+| `ECHO` 32 KiB 链路自检 | — | 32,768 B | **458.7 ms**（**69.8 KiB/s**） | 8 KiB OCRAM 无锁 SPSC 中断环形队列 |
+| 全量冷擦写 + 64 KiB 严格读回（`v1`） | 0 / 16 | 65,536 B | **1.771 s**（写 **75.0 KiB/s**，读回 **75.7 KiB/s**） | 逐字节回读 0 差异，试跑自确认上线 |
+| 跨版 `CRC_MAP` 空口差分（`v1 → v2`） | 14 / 16 | 8,192 B | **0.215 s**（等效 **298.4 KiB/s**） | 仅补传 2 块，自确认并备份 `v1` |
+| 同版 `CRC_MAP` 空口跳过（`v2 → v2`） | 16 / 16 | 0 B | **0.064 s**（等效 **998.4 KiB/s**） | 0 字节载荷直接提交 |
+| 传输中 `ABORT` + `CRC_MAP` 断点续传（`v3`） | 14 / 16 | 8,192 B | **0.174 s**（等效 **367.2 KiB/s**） | 中断后仅补传剩余有效块并自确认 |
+| 手动 `CMD_ROLLBACK`（`v3 → v2`） | — | — | 自动重启还原 | 从 `BACKUP` 恢复 `v2` 并确认 `CONFIRMED` |
+| 坏固件 3 次 WDT 自动回滚（`bad → v2`） | 12 / 16 | 16,384 B | **21.38 s**（REBOOT 后） | 3 次 6.0 s 硬件看门狗复位后自动还原 `v2` |
+
+### CH32H417（双核 V3F+V5F，片上 XIP + 外置 8 MiB CherryFlash，USBFS WinUSB）
+
+[CH32H417 参考实现](reference/CH32H417/) 面向双核 RISC-V 架构，片上 Code Flash 仅存放运行态（32 KiB XIP BL + 128 KiB V3F APP + 256 KiB V5F APP + 2 × 8 KiB `META0/1`，兼容 480 KiB/960 KiB 模式），将双核 `STAGING` 与 `BACKUP` 下沉至 SPI1 外部 NOR Flash（基于 CherryFlash SFDP 自动识别，实测 `GD25Q64ESIG` 8 MiB）。冷复位后仅 V3F 单核运行 BL（绝不唤醒 V5F），通过 `0x0B CMD_COMMIT_PAIR` 支持双核原子提交，应用运行期经保留 SRAM `0x2017EE00`（`ATOH` 交接槽）向单核 BL 发起试跑确认，规避 V5F 运行期擦写片上 Flash 的总线风险。
+
+Bootloader 固件大小为 **27,672 B**（32 KiB 预留槽），在 WinUSB（`FFFE:0417`，EP `0x01/0x82`）下实测 `ECHO` 32 KiB **0.21 s（154.4 KiB/s）**、外置 `GD25Q64E`（8 MiB）SFDP 自动识别、V3F（69,032 B，**3.54 s / 19.1 KiB/s**）与 V5F（81,480 B，**4.18 s / 19.0 KiB/s**）写入逐字节回读及 `CMD_COMMIT_PAIR` 双槽原子安装。完整分区规划、6 状态机与芯片移植注意事项见 [CH32H417 双核 OTA 与外置 Flash](docs/CH32H417双核OTA与外置Flash.md)。
 
 ## 快速上手
 
-以 [GD32F303 双通道端口](reference/GD32F303/)（或 [STM32F407 端口](reference/STM32F407/f407_bl_port.c)）为例，接入新芯片只需定义一份 Flash 布局和一组硬件回调，无需复制协议状态机：
+以 [GD32F303 双通道端口](reference/GD32F303/)、[SF32LB52 串口端口](reference/SF32LB52/) 或 [STM32F407 端口](reference/STM32F407/f407_bl_port.c) 为例，接入新芯片只需定义一份 Flash 布局和一组硬件回调，无需复制协议状态机：
 
 1. **规划分区。** 参考 [`bl_config.h`](template/bl_config.h) 填写 `bl_layout_t`，指定三槽和两份 META 的地址、容量、擦除粒度、镜像标识与试跑次数。按物理扇区核对每次擦除的实际范围。
 2. **实现端口。** 从 [`bl_port.c`](template/bl_port.c) 开始，实现 `bl_port_ops_t` 的 9 个回调，覆盖 Flash 读写与擦除、启动请求、救援引脚、崩溃计数、试跑看门狗和 APP 跳转。
 3. **接入公共核心与会话层。** 将 `source/bl_core.c`、`source/bl_crc32.c`、`source/bl_stage.c` 加入工程，在硬件初始化后调用 `bl_core_boot(&layout, &ops)`；返回 `false` 时调用 `bl_stage_init()` 进入固件接收。
 4. **挂载一种或多种传输。**
-   - 直接挂载公共 [`usb_ota_server.c`](transports/usb-ota/usb_ota_server.c)（USB OTA1 v1.2 + `CRC_MAP`）和/或 [`uart_ota_server.c`](transports/uart-ota/uart_ota_server.c)（`0x55 0xAA` 串口帧协议），主循环轮询即可（示例见 98 行 [GD32F303 `bl_main.c`](reference/GD32F303/bl_main.c)）；
+   - 直接挂载公共 [`usb_ota_server.c`](transports/usb-ota/usb_ota_server.c)（USB OTA1 v1.2 + `CRC_MAP`）和/或 [`uart_ota_server.c`](transports/uart-ota/uart_ota_server.c)（`0x55 0xAA` 串口帧协议），主循环轮询即可（双通道示例见 98 行 [GD32F303 `bl_main.c`](reference/GD32F303/bl_main.c)，纯 1 Mbps 串口示例见 32 行 [SF32LB52 `bl_main.c`](reference/SF32LB52/bl_main.c)）；
    - 对于 4G-DTU / BLE / 以太网等重型链路，可在 APP 后台调用 `bl_stage_write()` 写入 `STAGING`，收完调用 `bl_stage_commit()` 并软复位，由 `bl_core_boot()` 接管安装与回滚。
 5. **在 APP 中确认试跑。** 关键自检通过后，调用 [`Ota_ConfirmBootIfTrial()`](reference/GD32F303/gd32_ota_meta.c)（或通过 GD32F303 的 `0x08000200` 固定地址纯栈式 BL API 表）确认新镜像。
 
@@ -102,7 +142,7 @@ PIPE 的 **1.393 s** 截止到 BL 回复 `REBOOT`，不含重启后的安装和�
 | 核心接口 | [`bl_core.h`](source/bl_core.h) | `bl_image_valid()` 校验镜像，`bl_meta_load()` / `bl_meta_save()` 读写启动记录，`bl_copy_slot()` 在槽间复制镜像 |
 | CRC32 | [`bl_crc32.c`](source/bl_crc32.c) | 提供整段和分块校验，供镜像、接收会话和 META 共用 |
 | 平台适配 | [`bl_port.h`](source/bl_port.h) | `bl_layout_t` 描述分区与擦写参数，`bl_port_ops_t` 定义硬件操作 |
-| USB 传输服务 | [`transports/usb-ota/`](transports/usb-ota/) | OTA1 v1.2 协议头、可复用 [`usb_ota_server.c`](transports/usb-ota/usb_ota_server.c) 及 CH585 / GD32F30x 的 CherryUSB 控制器适配 |
+| USB 传输服务 | [`transports/usb-ota/`](transports/usb-ota/) | OTA1 v1.2 协议头、可复用 [`usb_ota_server.c`](transports/usb-ota/usb_ota_server.c) 及 CH585 / CH32H417 / GD32F30x 的 CherryUSB 控制器适配 |
 | UART 传输服务 | [`transports/uart-ota/`](transports/uart-ota/) | 变长带 CRC32 校验的串口/RS485 帧协议与可复用 [`uart_ota_server.c`](transports/uart-ota/uart_ota_server.c)，与 USB 共享同一 `bl_stage_t` |
 
 ### 启动状态机
@@ -133,7 +173,7 @@ USB 下载先写入独立的 STAGING。`PIPE_BEGIN` 启用双缓冲，允许设�
 
 ### 命令与设备识别
 
-五套 BL 均使用 Bulk `0x02 OUT` / `0x83 IN`，普通请求长 512 B，基础响应长 64 B。主机通过 `INFO` 查询设备支持的写入模式。
+单核 USB BL 均使用 Bulk `0x02 OUT` / `0x83 IN`（CH32H417 双核版使用 `0x01 OUT` / `0x82 IN`），普通请求长 512 B，基础响应长 64 B。主机通过 `INFO` 查询设备支持的写入模式。
 
 三款 WCH 的测试 APP 使用 512 B → 1024 B 的 JSON 通道。`USB_STATS` 返回版本、CRC 和时钟频率，`USB_BOOT` 回复 `{"ok":1,"boot":1}` 后复位进入 BL。STM32F407 和 GD32F303 的 USB 通信由 BL 提供，正常确认示例中的 APP 调用 `Ota_RebootToBootloader()` 返回 BL（GD32F303 通过 `0x08000200` 固定地址 API 表调用）。
 
@@ -159,19 +199,21 @@ USB OTA 的设备端 USB 栈使用 **CherryUSB**：
 | CH32V307 | v1.7.0 | `port/ch32/ch32hs` |
 | CH32V467 | v1.7.99 | `port/wch/usbhs` |
 | CH585 | v1.7.99 | v1.5.3 `port/ch32/ch58x` |
+| CH32H417 | v1.7.0 | `port/wch/usbfs`（已含 CH32H417 `SETUP` 适配） |
 | STM32F407 | v1.5.2 | `port/dwc2`（OTG_FS） |
 | GD32F303 | v1.5.2 | `port/fsdev`（USBD，已含 GD32F30x 适配） |
 
 ## UART / 串口帧传输（可选传输参考）
 
-[`transports/uart-ota/`](transports/uart-ota/) 提供与 USB OTA1 共享同一套命令码、64 B `ch32bl_rsp_t` 和 `bl_stage_t` 会话层的变长帧协议（`0x55 0xAA` 16 B 帧头 + 0..4096 B 载荷 + 4 B IEEE CRC32），适用于 UART、RS485、4G-DTU 透传和无 USB 的 MCU，且可与 USB 通道共存于同一 Bootloader 并通过 `CRC_MAP` 跨通道接力续传。详细帧格式与实测数据见 [GD32F303 双通道与实机验证](docs/gd32f303-dual-transport.md)。
+[`transports/uart-ota/`](transports/uart-ota/) 提供与 USB OTA1 共享同一套命令码、64 B `ch32bl_rsp_t` 和 `bl_stage_t` 会话层的变长帧协议（`0x55 0xAA` 16 B 帧头 + 0..4096 B 载荷 + 4 B IEEE CRC32），适用于 UART、RS485、4G-DTU 透传和无原生 USB 的 MCU（如板载 CH340 的 [SF32LB52](reference/SF32LB52/)，实测 1 Mbps 稳定跑通全链路），且可与 USB 通道共存于同一 Bootloader 并通过 `CRC_MAP` 跨通道接力续传。详细帧格式与双通道实测数据见 [GD32F303 双通道与实机验证](docs/GD32F303双通道与实机验证.md)。
 
 ## 已知边界
 
 - CRC32 用于检测数据损坏。当前框架未实现固件签名验证或版本防降级。
-- 实机验证覆盖 CH32V307VCT6、CH32V467WEU6、CH585M、STM32F407VGT6 和 GD32F303VET6 的上述分区与测试镜像。其他型号和存储配置需单独验证。
+- 实机验证覆盖 CH32V307VCT6、CH32V467WEU6、CH585M、CH32H417、STM32F407VGT6、GD32F303VET6、SF32LB52 和 BL618 的上述分区与测试镜像。其他型号和存储配置需单独验证。
 
 ## 开源协议
 
 - 本项目源码采用 [MIT License](LICENSE)。
 - `transports/usb-ota/cherryusb_port_*` 下的 CherryUSB 控制器适配文件遵循原项目 [Apache-2.0 License](third_party/LICENSE-CherryUSB.txt)。
+- [SF32LB52 参考实现](reference/SF32LB52/) 与 [CH32H417 参考实现](reference/CH32H417/) 所对接的 CherryFlash NOR 驱动及主机端口遵循原项目 [Apache-2.0 License](third_party/LICENSE-CherryFlash.txt)。
