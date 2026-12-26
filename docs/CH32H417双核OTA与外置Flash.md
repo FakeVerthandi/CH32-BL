@@ -1,6 +1,6 @@
 # CH32H417 双核 Bootloader 与外置 CherryFlash USB OTA
 
-本文说明 [CH32H417 参考实现](../reference/CH32H417/) 的双核存储分离架构、内存分区、6 状态机与双核原子提交协议，以及芯片级硬件注意事项与参考性能数据。
+本文说明 [CH32H417 参考实现](../reference/full/CH32H417/) 的双核存储分离架构、内存分区、6 状态机与双核原子提交协议，以及芯片级硬件注意事项与参考性能数据。
 
 ## 1. 架构概览与设计边界
 
@@ -11,7 +11,7 @@ CH32H417 包含 **QingKe V3F** 与 **QingKe V5F** 两个 RISC-V 内核。双核 
 1. **单核 XIP 启动**：冷复位后仅 V3F 在片上 Flash `0x0000_0000`（32 KiB 槽）直接 XIP 运行 Bootloader，BL 生命周期内**不唤醒 V5F**；所有片上 Flash 擦写均在单核 BL 上下文中执行，避免 V5F 运行期访问片上总线引发冲突。
 2. **片上仅放运行态，外置 CherryFlash 承担 `STAGING` 与 `BACKUP`**：双核业务固件合计占用 384 KiB（V3F 128 KiB + V5F 256 KiB）。将 `STAGING` 与 `BACKUP` 下沉至 SPI1 外部 NOR Flash（基于 CherryFlash SFDP 自动识别，参考颗粒为 8 MiB `GD25Q64ESIG`）后，片上总分区完整落在 **480 KiB** 安全边界内，向上兼容 960 KiB 模式，并支持单核独立升级与双核原子升级/回滚。
 3. **8 KiB 物理页对齐**：CH32H417 在 480 KiB 模式下片上页大小为 4 KiB，在 960 KiB 模式下为 **8 KiB**。所有片上分区（包括两份 Ping-Pong `META0`/`META1`）均按 **≥ 8 KiB** 对齐，确保两种容量模式下擦除任一区都不影响相邻区。
-4. **双核联锁确认经由保留 SRAM 交接**：V3F 与 V5F 同时运行完成业务自检后，**不得在应用态擦写片上 `META`**。V3F 通过 [`Ota_ConfirmBootIfTrial()`](../reference/CH32H417/h417_bl_port.c) 向保留 SRAM 交接槽（`0x2017_EE00`）写入带 `META.seq` 绑定与 CRC32 的 `CONFIRM_REQ` 并软复位，重启后由单核 BL 将 `CONFIRMED` 持久化。
+4. **双核联锁确认经由保留 SRAM 交接**：V3F 与 V5F 同时运行完成业务自检后，**不得在应用态擦写片上 `META`**。V3F 通过 [`Ota_ConfirmBootIfTrial()`](../reference/full/CH32H417/h417_bl_port.c) 向保留 SRAM 交接槽（`0x2017_EE00`）写入带 `META.seq` 绑定与 CRC32 的 `CONFIRM_REQ` 并软复位，重启后由单核 BL 将 `CONFIRMED` 持久化。
 
 ### 硬件外设映射
 
@@ -38,7 +38,7 @@ CH32H417 包含 **QingKe V3F** 与 **QingKe V5F** 两个 RISC-V 内核。双核 
 
 ### 2.2 片上 896 KiB SRAM 隔离布局
 
-[链接脚本 `Link_bl.ld`](../reference/CH32H417/Link_bl.ld) 将 BL 的 `.data`（含 `.data.ramcode`）、`.bss` 与 8 KiB 栈限定在 **`0x2014_0000 – 0x2017_DFFF`（248 KiB）**，与 V3F 启动搬运区及顶部交接/共享区互不重叠：
+[链接脚本 `Link_bl.ld`](../reference/full/CH32H417/Link_bl.ld) 将 BL 的 `.data`（含 `.data.ramcode`）、`.bss` 与 8 KiB 栈限定在 **`0x2014_0000 – 0x2017_DFFF`（248 KiB）**，与 V3F 启动搬运区及顶部交接/共享区互不重叠：
 
 | SRAM 域 | 地址范围 | 容量 | 用途 |
 |---|---|---:|---|
@@ -62,13 +62,13 @@ CH32H417 包含 **QingKe V3F** 与 **QingKe V5F** 两个 RISC-V 内核。双核 
 
 ### 3.1 64 B 嵌入式镜像头（`+0x200`）
 
-V3F（`0x0000_8200`）与 V5F（`0x0002_8200`）均在槽起点 `+0x200` 放置 64 B [`H417OtaImageHeader_t`](../reference/CH32H417/ota_meta.h)：
+V3F（`0x0000_8200`）与 V5F（`0x0002_8200`）均在槽起点 `+0x200` 放置 64 B [`H417OtaImageHeader_t`](../reference/full/CH32H417/ota_meta.h)：
 - `magic = 0x37313448`（`"H417"`）、`fmt_ver = 1`、`target_core`（`1=V3F / 2=V5F`）、`app_base`（`0x00008000` / `0x00028000`）、`image_size`、`image_crc32`（偏移 20，计算整段 IEEE CRC32 时将该 4 B 字段清零）、`fw_version`、`flags`、`target[32]`。
-- [`Ota_CheckHeaderFields()`](../reference/CH32H417/h417_ota_meta.c) 除校验头字段外，还会解码槽首字指令，确认其为向镜像内部跳转的 RISC-V `jal x0, handle_reset`（`(first_word & 0xFFF) == 0x06F` 且前向目标位于 `[0x240, image_size)`）。
+- [`Ota_CheckHeaderFields()`](../reference/full/CH32H417/h417_ota_meta.c) 除校验头字段外，还会解码槽首字指令，确认其为向镜像内部跳转的 RISC-V `jal x0, handle_reset`（`(first_word & 0xFFF) == 0x06F` 且前向目标位于 `[0x240, image_size)`）。
 
 ### 3.2 Ping-Pong 元数据与 6 状态机
 
-[`H417OtaMeta_t`](../reference/CH32H417/ota_meta.h) 共 76 B（魔数 `OTAM`，包含 `seq`、双核三槽尺寸与 CRC32、`pending_mask` bit0=V3F / bit1=V5F、`tries_left` 和 `meta_crc32`），轮换写入 `META0`/`META1` 并在单页 256 B 编程后回读核对。
+[`H417OtaMeta_t`](../reference/full/CH32H417/ota_meta.h) 共 76 B（魔数 `OTAM`，包含 `seq`、双核三槽尺寸与 CRC32、`pending_mask` bit0=V3F / bit1=V5F、`tries_left` 和 `meta_crc32`），轮换写入 `META0`/`META1` 并在单页 256 B 编程后回读核对。
 
 ```text
 CONFIRMED ──(COMMIT / COMMIT_PAIR)──▶ PENDING_INSTALL ──(双核备份 + 校验)──▶ INSTALLING
@@ -84,14 +84,14 @@ CONFIRMED ──(COMMIT / COMMIT_PAIR)──▶ PENDING_INSTALL ──(双核备
 注：META 双页损坏或显式 ABORT(arg0=1) 中断安装/试跑/回滚时进入 RECOVERY，仅接受双核完整恢复或回滚。
 ```
 
-关键原子性与掉电保护规则（实现于 [`bl_main.c`](../reference/CH32H417/bl_main.c)）：
+关键原子性与掉电保护规则（实现于 [`bl_main.c`](../reference/full/CH32H417/bl_main.c)）：
 - **备份先于擦写**：`PENDING_INSTALL` 阶段先预检外存源镜像（`preflight`），并对 **V3F 和 V5F 两个旧核**都完成备份绑定（即使只升级单个核，也保留同一代双核备份供手动双核回滚），完成后才持久化 `INSTALLING`。
 - **掉电续装不覆盖备份**：进入 `INSTALLING` 后若中途断电，重启时跳过备份直接对尚未与源镜像一致的核执行擦除重装，不以残缺的片上镜像覆盖外存 `BACKUP`。
-- **试跑看门狗与跳转交接**：每次 `TRIAL` 跳转前先递减 `tries_left` 并落盘 `META`，随后由 [`BlPort_JumpToV3fApp()`](../reference/CH32H417/h417_bl_port.c) 关闭 USBFS 与 SPI1、清空 PFIC 全部使能/挂起位和 `SysTick0`、复位 GPIO、**切回 HSI 并关闭 PLL/USBHSPLL**、开启 IWDG（`/128`、重载 `2500`，40 kHz LSI 标称约 8 s），最后触发 `Software_IRQn`，在 M 模式的 [`SW_Handler()`](../reference/CH32H417/bl_it.c) 中执行 `fence iorw, iorw; fence.i; jr 0x00008000`。
+- **试跑看门狗与跳转交接**：每次 `TRIAL` 跳转前先递减 `tries_left` 并落盘 `META`，随后由 [`BlPort_JumpToV3fApp()`](../reference/full/CH32H417/h417_bl_port.c) 关闭 USBFS 与 SPI1、清空 PFIC 全部使能/挂起位和 `SysTick0`、复位 GPIO、**切回 HSI 并关闭 PLL/USBHSPLL**、开启 IWDG（`/128`、重载 `2500`，40 kHz LSI 标称约 8 s），最后触发 `Software_IRQn`，在 M 模式的 [`SW_Handler()`](../reference/full/CH32H417/bl_it.c) 中执行 `fence iorw, iorw; fence.i; jr 0x00008000`。
 
 ## 4. USBFS WinUSB 协议与进 BL 入口
 
-[前台 OTA 服务 `h417_ota_server.c`](../reference/CH32H417/h417_ota_server.c) 与单核 USB OTA1 共用 `OTA1` 魔数、512 B 请求帧和 64 B 响应帧，扩展支持双核寻址与原子提交：
+[前台 OTA 服务 `h417_ota_server.c`](../reference/full/CH32H417/h417_ota_server.c) 与单核 USB OTA1 共用 `OTA1` 魔数、512 B 请求帧和 64 B 响应帧，扩展支持双核寻址与原子提交：
 
 | 命令字 | 含义 | 双核适配说明 |
 |---|---|---|
@@ -119,10 +119,10 @@ CONFIRMED ──(COMMIT / COMMIT_PAIR)──▶ PENDING_INSTALL ──(双核备
 | 模块 | 硬件特性 / 约束 | 端口处理方式与源码位置 |
 |---|---|---|
 | **USBFS `SETUP` 事务** | CH32H417 USBFS 收到 `TOKEN_SETUP` 时，`INT_ST.ENDP` 保持 `0x0F` 且硬件不会将 `RX_LEN` 更新为 `8`（与出厂 System ROM 行为一致） | 仅对 `OUT`/`IN` 事务执行端点索引与使能过滤；`TOKEN_SETUP` 分支不校验 `ENDP` 与 `RX_LEN`，直接从 `ep0_dma` 读取 8 B 提交协议栈（[`usb_dc_usbfs.c`](../transports/usb-ota/cherryusb_port_ch32h417_usbfs/usb_dc_usbfs.c)） |
-| **双核 PFIC 中断分配** | 热复位后 `USBFS_IRQn (67)` 可能归属 V5F；芯片库 `core_riscv.h` 的 `NVIC_SetAllocateIRQ()` 会直接跳过 `IRQn > 31` 的外设中断 | 使能 `USBFS_IRQn` 前直接写寄存器 `NVIC->IALLOCR[(uint32_t)USBFS_IRQn] = Core_ID_V3F;`（[`h417_usb_glue.c`](../reference/CH32H417/h417_usb_glue.c)） |
-| **V3F 计时与外置 Flash** | `MCYCLE`/`UCYCLE` 仅在 V5F 核实现，V3F 核上恒读 `0`，不可用于微秒超时计时 | `chry_spi_get_time_us()` 使用 V3F 专属 32 位 `SysTick0->CNT` 自由向上计数（HCLK 不分频，停表时自动续计）；外置 Flash 就绪判定基于 SFDP 容量（`≥ 1 MiB`）与 4 KiB 扇区几何参数，不绑定单一 JEDEC ID（[`chry_spi_port_ch32h417.c`](../reference/CH32H417/chry_spi_port_ch32h417.c)、[`h417_ext_flash.c`](../reference/CH32H417/h417_ext_flash.c)） |
-| **纯 Flash XIP 片上擦写** | BL 在 Flash 中 XIP 运行，快速页编程（`PAGE_PG`）或页擦除期间 Flash 总线忙会阻断取指 | `erase_page_ram()` 与 `program_page()` 标记为 `.data.ramcode` 随 `.data` 搬入 `0x2014_0000+` SRAM 运行；函数体内全部寄存器操作内联展开、零 Flash 子函数调用（注意避免 `-msave-restore` 生成指向 Flash 的 `__riscv_save_*`），加锁后执行 `fence iorw, iorw; fence.i` 再返回（[`h417_bl_port.c`](../reference/CH32H417/h417_bl_port.c)） |
-| **480K/960K 片上页擦除** | EVT 提供的 `FLASH_ROM_ERASE()` 在 480 KiB 模式下存在擦除长度计算缺陷，不可用于分区擦除 | 禁用 `FLASH_ROM_ERASE()`，由 `OtaFlash_EraseRange()` 根据 `FLASH_GetCapacity()` 动态取页长（4 KiB / 8 KiB）逐页擦除，并拒绝落入 `< 0x0000_8000` BL 保护区的请求（[`h417_bl_port.c`](../reference/CH32H417/h417_bl_port.c)） |
+| **双核 PFIC 中断分配** | 热复位后 `USBFS_IRQn (67)` 可能归属 V5F；芯片库 `core_riscv.h` 的 `NVIC_SetAllocateIRQ()` 会直接跳过 `IRQn > 31` 的外设中断 | 使能 `USBFS_IRQn` 前直接写寄存器 `NVIC->IALLOCR[(uint32_t)USBFS_IRQn] = Core_ID_V3F;`（[`h417_usb_glue.c`](../reference/full/CH32H417/h417_usb_glue.c)） |
+| **V3F 计时与外置 Flash** | `MCYCLE`/`UCYCLE` 仅在 V5F 核实现，V3F 核上恒读 `0`，不可用于微秒超时计时 | `chry_spi_get_time_us()` 使用 V3F 专属 32 位 `SysTick0->CNT` 自由向上计数（HCLK 不分频，停表时自动续计）；外置 Flash 就绪判定基于 SFDP 容量（`≥ 1 MiB`）与 4 KiB 扇区几何参数，不绑定单一 JEDEC ID（[`chry_spi_port_ch32h417.c`](../reference/full/CH32H417/chry_spi_port_ch32h417.c)、[`h417_ext_flash.c`](../reference/full/CH32H417/h417_ext_flash.c)） |
+| **纯 Flash XIP 片上擦写** | BL 在 Flash 中 XIP 运行，快速页编程（`PAGE_PG`）或页擦除期间 Flash 总线忙会阻断取指 | `erase_page_ram()` 与 `program_page()` 标记为 `.data.ramcode` 随 `.data` 搬入 `0x2014_0000+` SRAM 运行；函数体内全部寄存器操作内联展开、零 Flash 子函数调用（注意避免 `-msave-restore` 生成指向 Flash 的 `__riscv_save_*`），加锁后执行 `fence iorw, iorw; fence.i` 再返回（[`h417_bl_port.c`](../reference/full/CH32H417/h417_bl_port.c)） |
+| **480K/960K 片上页擦除** | EVT 提供的 `FLASH_ROM_ERASE()` 在 480 KiB 模式下存在擦除长度计算缺陷，不可用于分区擦除 | 禁用 `FLASH_ROM_ERASE()`，由 `OtaFlash_EraseRange()` 根据 `FLASH_GetCapacity()` 动态取页长（4 KiB / 8 KiB）逐页擦除，并拒绝落入 `< 0x0000_8000` BL 保护区的请求（[`h417_bl_port.c`](../reference/full/CH32H417/h417_bl_port.c)） |
 
 > **调试器烧录提示**：使用 OpenOCD 烧录时，默认 `-work-area-phys 0x20000000` 在 CH32H417 上不可写，需指向可用共享 SRAM（如 `0x20164000`）；另外全片擦除命令会同时清除后续 APP 槽，单刷 BL 时需按页/扇区操作。
 
@@ -144,14 +144,14 @@ CONFIRMED ──(COMMIT / COMMIT_PAIR)──▶ PENDING_INSTALL ──(双核备
 
 | 文件 | 路径 | 职责 |
 |---|---|---|
-| 布局与协议 | [ota_meta.h](../reference/CH32H417/ota_meta.h) | 片上/外置分区表、64 B `H417` 镜像头、76 B `OTAM` 元数据、32 B `ATOH` 交接槽与 USB 协议定义 |
-| 内部总头 | [h417_bl.h](../reference/CH32H417/h417_bl.h) | 统一声明板级端口、外置 Flash、双核槽操作与 USBFS 胶水接口 |
-| 启动状态机 | [bl_main.c](../reference/CH32H417/bl_main.c) | 6 状态双核启动决策（备份、续装、试跑、回滚、恢复）与 `main()` 入口 |
-| 硬件端口层 | [h417_bl_port.c](../reference/CH32H417/h417_bl_port.c) | 400/100 MHz 时钟与 HSI 回退、LED/救援键、`.data.ramcode` 安全擦写、SRAM 交接槽、试跑 IWDG 与 V3F 跳转 |
-| 元数据与槽操作 | [h417_ota_meta.c](../reference/CH32H417/h417_ota_meta.c) | 64 B 查表 CRC32、双核镜像头校验、Ping-Pong `META0/1` 及外置 Flash 备份/安装 |
-| 外置 Flash 封装 | [h417_ext_flash.c](../reference/CH32H417/h417_ext_flash.c) | CherryFlash 探测、通用 SFDP 就绪判定与同步读写擦封装 |
-| CherryFlash 端口 | [chry_spi_port_ch32h417.c](../reference/CH32H417/chry_spi_port_ch32h417.c) | CH32H417 SPI1 单线主机驱动与 `SysTick0` 微秒计时器 |
-| USBFS 胶水与描述符 | [h417_usb_glue.c](../reference/CH32H417/h417_usb_glue.c)、[bl_desc.c](../reference/CH32H417/bl_desc.c)、[usb_config.h](../reference/CH32H417/usb_config.h) | `USBHSPLL/10` 时钟、PFIC V3F 中断路由、WinUSB 描述符与 CherryUSB 配置 |
+| 布局与协议 | [ota_meta.h](../reference/full/CH32H417/ota_meta.h) | 片上/外置分区表、64 B `H417` 镜像头、76 B `OTAM` 元数据、32 B `ATOH` 交接槽与 USB 协议定义 |
+| 内部总头 | [h417_bl.h](../reference/full/CH32H417/h417_bl.h) | 统一声明板级端口、外置 Flash、双核槽操作与 USBFS 胶水接口 |
+| 启动状态机 | [bl_main.c](../reference/full/CH32H417/bl_main.c) | 6 状态双核启动决策（备份、续装、试跑、回滚、恢复）与 `main()` 入口 |
+| 硬件端口层 | [h417_bl_port.c](../reference/full/CH32H417/h417_bl_port.c) | 400/100 MHz 时钟与 HSI 回退、LED/救援键、`.data.ramcode` 安全擦写、SRAM 交接槽、试跑 IWDG 与 V3F 跳转 |
+| 元数据与槽操作 | [h417_ota_meta.c](../reference/full/CH32H417/h417_ota_meta.c) | 64 B 查表 CRC32、双核镜像头校验、Ping-Pong `META0/1` 及外置 Flash 备份/安装 |
+| 外置 Flash 封装 | [h417_ext_flash.c](../reference/full/CH32H417/h417_ext_flash.c) | CherryFlash 探测、通用 SFDP 就绪判定与同步读写擦封装 |
+| CherryFlash 端口 | [chry_spi_port_ch32h417.c](../reference/full/CH32H417/chry_spi_port_ch32h417.c) | CH32H417 SPI1 单线主机驱动与 `SysTick0` 微秒计时器 |
+| USBFS 胶水与描述符 | [h417_usb_glue.c](../reference/full/CH32H417/h417_usb_glue.c)、[bl_desc.c](../reference/full/CH32H417/bl_desc.c)、[usb_config.h](../reference/full/CH32H417/usb_config.h) | `USBHSPLL/10` 时钟、PFIC V3F 中断路由、WinUSB 描述符与 CherryUSB 配置 |
 | USBFS 控制器端口 | [usb_dc_usbfs.c](../transports/usb-ota/cherryusb_port_ch32h417_usbfs/usb_dc_usbfs.c) | CherryUSB `wch/usbfs` 适配（含 CH32H417 `TOKEN_SETUP` 处理与 `H417_UsbPartialOut`） |
-| USB OTA 服务 | [h417_ota_server.c](../reference/CH32H417/h417_ota_server.c) | 双核 USBFS WinUSB OTA1 前台命令解析、4 KiB 块写回读与 `CMD_COMMIT_PAIR` |
-| 启动与链接脚本 | [startup_bl.S](../reference/CH32H417/startup_bl.S)、[Link_bl.ld](../reference/CH32H417/Link_bl.ld)、[bl_it.c](../reference/CH32H417/bl_it.c)、[ch32h417_conf.h](../reference/CH32H417/ch32h417_conf.h) | V3F XIP 启动、`0x20140000` SRAM 隔离链接与 M 模式 `SW_Handler` 跳转 |
+| USB OTA 服务 | [h417_ota_server.c](../reference/full/CH32H417/h417_ota_server.c) | 双核 USBFS WinUSB OTA1 前台命令解析、4 KiB 块写回读与 `CMD_COMMIT_PAIR` |
+| 启动与链接脚本 | [startup_bl.S](../reference/full/CH32H417/startup_bl.S)、[Link_bl.ld](../reference/full/CH32H417/Link_bl.ld)、[bl_it.c](../reference/full/CH32H417/bl_it.c)、[ch32h417_conf.h](../reference/full/CH32H417/ch32h417_conf.h) | V3F XIP 启动、`0x20140000` SRAM 隔离链接与 M 模式 `SW_Handler` 跳转 |

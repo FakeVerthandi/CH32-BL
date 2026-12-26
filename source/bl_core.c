@@ -3,7 +3,11 @@
 #include <stddef.h>
 #include <string.h>
 
-#define CHUNK_BYTES 4096U
+#if BL_STORAGE_MODE == BL_STORAGE_AB_SWAP
+#include "bl_swap.h"
+#endif
+
+#define CHUNK_BYTES BL_IO_CHUNK_BYTES
 
 /* Shared scratch space for validation, META readback and slot copies. */
 static uint8_t block_buf[CHUNK_BYTES];
@@ -72,7 +76,8 @@ static uint32_t meta_crc(const bl_meta_t *record)
     return bl_crc32(record, offsetof(bl_meta_t, meta_crc32));
 }
 
-bool bl_meta_load(const bl_layout_t *layout, const bl_port_ops_t *port, bl_meta_t *out)
+bool bl_meta_load_ex(const bl_layout_t *layout, const bl_port_ops_t *port,
+                     bl_meta_t *out, uint32_t *active_base_out)
 {
     bl_meta_t records[2];
     bool valid[2] = {false, false};
@@ -93,11 +98,19 @@ bool bl_meta_load(const bl_layout_t *layout, const bl_port_ops_t *port, bl_meta_
     bool use_first = valid[0] &&
                      (!valid[1] || (int32_t)(records[0].seq - records[1].seq) >= 0);
     *out = use_first ? records[0] : records[1];
+    if (active_base_out) {
+        *active_base_out = layout->meta_base[use_first ? 0U : 1U];
+    }
     return true;
 }
 
-bool bl_meta_save(const bl_layout_t *layout, const bl_port_ops_t *port,
-                  const bl_meta_t *meta)
+bool bl_meta_load(const bl_layout_t *layout, const bl_port_ops_t *port, bl_meta_t *out)
+{
+    return bl_meta_load_ex(layout, port, out, NULL);
+}
+
+bool bl_meta_save_ex(const bl_layout_t *layout, const bl_port_ops_t *port,
+                     const bl_meta_t *meta, uint32_t *written_base_out)
 {
     bl_meta_t current;
     uint32_t next_seq = bl_meta_load(layout, port, &current) ? current.seq + 1U : 1U;
@@ -115,14 +128,26 @@ bool bl_meta_save(const bl_layout_t *layout, const bl_port_ops_t *port,
     if (!port->flash_write(base, &record, sizeof record)) {
         return false;
     }
-    return port->flash_read(base, block_buf, sizeof record) &&
-           memcmp(block_buf, &record, sizeof record) == 0;
+    if (!port->flash_read(base, block_buf, sizeof record) ||
+        memcmp(block_buf, &record, sizeof record) != 0) {
+        return false;
+    }
+    if (written_base_out) {
+        *written_base_out = base;
+    }
+    return true;
+}
+
+bool bl_meta_save(const bl_layout_t *layout, const bl_port_ops_t *port,
+                  const bl_meta_t *meta)
+{
+    return bl_meta_save_ex(layout, port, meta, NULL);
 }
 
 /* Slot copy */
 
-static bool ranges_equal(const bl_port_ops_t *port, uint32_t dst, uint32_t src,
-                         uint32_t size)
+bool bl_ranges_equal(const bl_port_ops_t *port, uint32_t dst, uint32_t src,
+                     uint32_t size)
 {
     for (uint32_t off = 0; off < size; off += CHUNK_BYTES) {
         uint32_t len = chunk_size(size - off);
@@ -135,8 +160,8 @@ static bool ranges_equal(const bl_port_ops_t *port, uint32_t dst, uint32_t src,
     return true;
 }
 
-static bool copy_block(const bl_port_ops_t *port, uint32_t dst, uint32_t src,
-                       uint32_t size)
+bool bl_copy_range(const bl_port_ops_t *port, uint32_t dst, uint32_t src,
+                   uint32_t size)
 {
     if (!port->flash_erase(dst, size)) {
         return false;
@@ -162,14 +187,14 @@ bool bl_copy_slot(const bl_layout_t *layout, const bl_port_ops_t *port,
     for (uint32_t off = 0; off < size; off += block) {
         uint32_t len = size - off < block ? size - off : block;
         /* A failed pre-read falls through to copying. Final verification is mandatory. */
-        if (smart && ranges_equal(port, dst + off, src + off, len)) {
+        if (smart && bl_ranges_equal(port, dst + off, src + off, len)) {
             continue;
         }
-        if (!copy_block(port, dst + off, src + off, len)) {
+        if (!bl_copy_range(port, dst + off, src + off, len)) {
             return false;
         }
     }
-    return ranges_equal(port, dst, src, size);
+    return bl_ranges_equal(port, dst, src, size);
 }
 
 /* Boot state machine */
@@ -177,10 +202,12 @@ bool bl_copy_slot(const bl_layout_t *layout, const bl_port_ops_t *port,
 /* Slot validity changes as the same boot progresses through install and rollback. */
 typedef struct {
     bl_image_header_t app;
+#if BL_STORAGE_MODE == BL_STORAGE_3SLOT
     bl_image_header_t staging;
+    bool staging_valid;
+#endif
     bl_image_header_t backup;
     bool app_valid;
-    bool staging_valid;
     bool backup_valid;
 } slot_images_t;
 
@@ -204,6 +231,8 @@ static bool backup_app(const bl_layout_t *layout, const bl_port_ops_t *port,
     meta->backup_crc32 = slots->backup.image_crc32;
     return true;
 }
+
+#if BL_STORAGE_MODE == BL_STORAGE_3SLOT
 
 static bool save_app_state(const bl_layout_t *layout, const bl_port_ops_t *port,
                            bl_meta_t *meta, slot_images_t *slots,
@@ -271,6 +300,8 @@ static bool restore_backup(const bl_layout_t *layout, const bl_port_ops_t *port,
     return save_app_state(layout, port, meta, slots, BL_STATE_CONFIRMED, 0U);
 }
 
+#endif /* BL_STORAGE_MODE == BL_STORAGE_3SLOT */
+
 static bool boot_confirmed(const bl_layout_t *layout, const bl_port_ops_t *port,
                            bl_meta_t *meta, slot_images_t *slots, bool meta_valid)
 {
@@ -297,12 +328,20 @@ static bool boot_confirmed(const bl_layout_t *layout, const bl_port_ops_t *port,
 bool bl_core_boot(const bl_layout_t *layout, const bl_port_ops_t *port)
 {
     bl_meta_t meta = {0};
-    bool meta_valid = bl_meta_load(layout, port, &meta);
+    uint32_t active_meta_page = layout->meta_base[0];
+    bool meta_valid = bl_meta_load_ex(layout, port, &meta, &active_meta_page);
 
     slot_images_t slots = {0};
+#if BL_STORAGE_MODE == BL_STORAGE_AB_SWAP
+    /* Avoid redundant scan when resuming an interrupted A/B swap. */
+    if (!meta_valid || meta.state != BL_STATE_INSTALLING) {
+        slots.app_valid = bl_image_valid(layout, port, layout->app_base, &slots.app);
+    }
+#else
     slots.app_valid = bl_image_valid(layout, port, layout->app_base, &slots.app);
     slots.staging_valid = bl_image_valid(layout, port, layout->staging_base, &slots.staging);
     slots.backup_valid = bl_image_valid(layout, port, layout->backup_base, &slots.backup);
+#endif
 
     bool force_bl = port->boot_request_take();
     if (port->rescue_pin_low()) {
@@ -312,9 +351,25 @@ bool bl_core_boot(const bl_layout_t *layout, const bl_port_ops_t *port)
     /* A single boot can install, then start a trial or restore the backup. */
     if (meta_valid && (meta.state == BL_STATE_PENDING_INSTALL ||
                        meta.state == BL_STATE_INSTALLING)) {
+#if BL_STORAGE_MODE == BL_STORAGE_AB_SWAP
+        bl_swap_slots_t sw = {
+            .app          = slots.app,
+            .backup       = slots.backup,
+            .app_valid    = slots.app_valid,
+            .backup_valid = slots.backup_valid
+        };
+        if (!bl_swap_install(layout, port, &meta, active_meta_page, &sw)) {
+            return false;
+        }
+        slots.app = sw.app;
+        slots.backup = sw.backup;
+        slots.app_valid = sw.app_valid;
+        slots.backup_valid = sw.backup_valid;
+#else
         if (!install_staging(layout, port, &meta, &slots)) {
             return false;
         }
+#endif
     }
 
     if (!force_bl && meta_valid && meta.state == BL_STATE_TRIAL) {
@@ -335,9 +390,25 @@ bool bl_core_boot(const bl_layout_t *layout, const bl_port_ops_t *port)
     }
 
     if (meta_valid && meta.state == BL_STATE_ROLLING_BACK) {
+#if BL_STORAGE_MODE == BL_STORAGE_AB_SWAP
+        bl_swap_slots_t sw = {
+            .app          = slots.app,
+            .backup       = slots.backup,
+            .app_valid    = slots.app_valid,
+            .backup_valid = slots.backup_valid
+        };
+        if (!bl_swap_rollback(layout, port, &meta, &sw)) {
+            return false;
+        }
+        slots.app = sw.app;
+        slots.backup = sw.backup;
+        slots.app_valid = sw.app_valid;
+        slots.backup_valid = sw.backup_valid;
+#else
         if (!restore_backup(layout, port, &meta, &slots)) {
             return false;
         }
+#endif
     }
 
     if (force_bl || !slots.app_valid) {

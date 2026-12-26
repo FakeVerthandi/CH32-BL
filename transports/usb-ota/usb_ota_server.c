@@ -1,5 +1,12 @@
 /* Reusable CherryUSB OTA1 v1.2 transport server backed by CH32-BL/source/bl_stage.c.
  * Zero MCU-specific dependencies: compiles unchanged on ARM Cortex-M and RISC-V.
+ *
+ * Compile-time Lite shrink knobs (all default to full v1.3 behavior):
+ *   USB_OTA_ENABLE_PIPE      (1): enable dual-buffered 4 KiB PIPE_BEGIN (~8.2 KiB RAM)
+ *   USB_OTA_SHARED_BUF       (0): when PIPE=0, share single RX/TX block buffer (saves 4 KiB RAM)
+ *   USB_OTA_BLK_MAX          (4096): max synchronous block / readback payload size
+ *   USB_OTA_ENABLE_WRITE_256 (1): enable legacy 256 B CMD_WRITE
+ *   USB_OTA_ENABLE_ECHO      (1): enable CMD_ECHO loopback self-test
  */
 #include "usb_ota_server.h"
 #include "ota_protocol.h"
@@ -7,38 +14,67 @@
 
 #include <string.h>
 
-#define USB_OTA_PIPE_MAX_PKT (sizeof(ch32bl_pipe_hdr_t) + CH32BL_BLK_MAX_BYTES + 4U)
+#ifndef USB_OTA_ENABLE_PIPE
+#define USB_OTA_ENABLE_PIPE 1
+#endif
 
-typedef struct __attribute__((packed, aligned(8))) {
-    ch32bl_pipe_hdr_t hdr;
-    uint8_t data[CH32BL_BLK_MAX_BYTES + 4U];
-} usb_pipe_slot_t;
-_Static_assert(sizeof(usb_pipe_slot_t) == USB_OTA_PIPE_MAX_PKT, "usb_pipe_slot_t size");
+#ifndef USB_OTA_SHARED_BUF
+#define USB_OTA_SHARED_BUF 0
+#endif
+
+#ifndef USB_OTA_BLK_MAX
+#define USB_OTA_BLK_MAX CH32BL_BLK_MAX_BYTES
+#endif
+
+#ifndef USB_OTA_ENABLE_WRITE_256
+#define USB_OTA_ENABLE_WRITE_256 1
+#endif
+
+#ifndef USB_OTA_ENABLE_ECHO
+#define USB_OTA_ENABLE_ECHO 1
+#endif
 
 static usb_ota_cfg_t g_cfg;
 static ch32bl_req_t rx_buf __attribute__((aligned(8)));
-static usb_pipe_slot_t pipe_slot[2];
-#define blk_buf (pipe_slot[0].data)
+
 static struct __attribute__((packed, aligned(8))) {
     ch32bl_rsp_t rsp;
-    uint8_t data[CH32BL_BLK_MAX_BYTES];
+    uint8_t data[USB_OTA_BLK_MAX];
 } tx_pkt;
+
+#if USB_OTA_ENABLE_PIPE
+#define USB_OTA_PIPE_MAX_PKT (sizeof(ch32bl_pipe_hdr_t) + USB_OTA_BLK_MAX + 4U)
+typedef struct __attribute__((packed, aligned(8))) {
+    ch32bl_pipe_hdr_t hdr;
+    uint8_t data[USB_OTA_BLK_MAX + 4U];
+} usb_pipe_slot_t;
+_Static_assert(sizeof(usb_pipe_slot_t) == USB_OTA_PIPE_MAX_PKT, "usb_pipe_slot_t size");
+static usb_pipe_slot_t pipe_slot[2];
+#define blk_buf (pipe_slot[0].data)
+#elif USB_OTA_SHARED_BUF
+/* Half-duplex protocol: synchronous BLK_BEGIN/ECHO RX never overlaps READ/CRC_MAP TX. */
+#define blk_buf (tx_pkt.data)
+#else
+static uint8_t blk_buf[USB_OTA_BLK_MAX] __attribute__((aligned(8)));
+#endif
 
 static volatile uint8_t usb_configured, usb_hs, usb_rx_armed, usb_tx_busy;
 static volatile uint8_t usb_rx_ready, usb_blk_ready;
 static volatile uint32_t usb_rx_len;
 static volatile uint8_t usb_reboot_pending;
 
-/* RX modes: 0=512B command, 1=4K write block (v1.1), 2=4K echo block (v1.1), 3=pipelined 4K (v1.2) */
+/* RX modes: 0=512B command, 1=write block (v1.1), 2=echo block (v1.1), 3=pipelined (v1.2) */
 static volatile uint8_t rx_mode;
 static uint32_t blk_offset, blk_len, blk_expect_crc;
 static uint16_t blk_seq;
 
+#if USB_OTA_ENABLE_PIPE
 /* Dual-buffered pipelined 4 KiB RX state (v1.2) */
 static volatile uint8_t pipe_wr_idx, pipe_rd_idx;
 static volatile uint8_t pipe_ready[2];
 static volatile uint32_t pipe_rx_len[2];
 static volatile uint32_t pipe_rem_rx, pipe_rem_proc;
+#endif
 
 static inline uint32_t lock_usb(void)
 {
@@ -61,8 +97,11 @@ static inline void led_notify(uint8_t a, uint8_t b)
 
 static void arm_rx_cmd(void)
 {
-    if (usb_configured && !usb_rx_armed && !usb_rx_ready && !usb_blk_ready &&
-        !pipe_ready[0] && !pipe_ready[1]) {
+    if (usb_configured && !usb_rx_armed && !usb_rx_ready && !usb_blk_ready
+#if USB_OTA_ENABLE_PIPE
+        && !pipe_ready[0] && !pipe_ready[1]
+#endif
+    ) {
         rx_mode = 0U;
         if (usbd_ep_start_read(0, CH32BL_USB_EP_OUT, (uint8_t *)&rx_buf, sizeof(rx_buf)) == 0) {
             usb_rx_armed = 1U;
@@ -80,6 +119,7 @@ static void arm_rx_blk(uint8_t mode, uint32_t len)
     }
 }
 
+#if USB_OTA_ENABLE_PIPE
 static void arm_rx_pipe(void)
 {
     if (usb_configured && rx_mode == 3U && !usb_rx_armed && pipe_rem_rx > 0U && !pipe_ready[pipe_wr_idx]) {
@@ -89,12 +129,14 @@ static void arm_rx_pipe(void)
         }
     }
 }
+#endif
 
 static void on_out_done(uint8_t bus, uint8_t ep, uint32_t n)
 {
     (void)bus;
     (void)ep;
     usb_rx_armed = 0U;
+#if USB_OTA_ENABLE_PIPE
     if (rx_mode == 3U) {
         uint8_t s = pipe_wr_idx;
         pipe_rx_len[s] = n;
@@ -106,6 +148,7 @@ static void on_out_done(uint8_t bus, uint8_t ep, uint32_t n)
         arm_rx_pipe();
         return;
     }
+#endif
     usb_rx_len = n;
     if (rx_mode != 0U) {
         usb_blk_ready = 1U;
@@ -130,9 +173,11 @@ static void on_usb_event(uint8_t bus, uint8_t ev)
         ev == USBD_EVENT_CONFIGURED) {
         usb_configured = usb_hs = usb_rx_armed = usb_rx_ready = usb_blk_ready = usb_tx_busy = 0U;
         rx_mode = 0U;
+#if USB_OTA_ENABLE_PIPE
         pipe_wr_idx = pipe_rd_idx = 0U;
         pipe_ready[0] = pipe_ready[1] = 0U;
         pipe_rem_rx = pipe_rem_proc = 0U;
+#endif
         if (ev == USBD_EVENT_CONFIGURED) {
             usb_configured = 1U;
             usb_hs = (usbd_get_port_speed(bus) == USB_SPEED_HIGH) ? 1U : 0U;
@@ -167,21 +212,33 @@ static void fill_status(ch32bl_rsp_t *rsp, uint16_t cmd, uint16_t seq, uint32_t 
                         (info.app_valid ? 2U : 0U) |
                         (info.backup_valid ? 4U : 0U) |
                         (info.staging_valid ? 8U : 0U) |
-                        CH32BL_CAP_BLK_4K | CH32BL_CAP_READBACK | CH32BL_CAP_ECHO |
-                        CH32BL_CAP_PIPE_4K | CH32BL_CAP_CRC_MAP |
-                        (info.smart_capable ? CH32BL_CAP_SMART_WR : 0U);
+                        ((USB_OTA_BLK_MAX >= CH32BL_BLK_MAX_BYTES) ? CH32BL_CAP_BLK_4K : 0U) |
+                        CH32BL_CAP_READBACK |
+#if USB_OTA_ENABLE_ECHO
+                        CH32BL_CAP_ECHO |
+#endif
+#if USB_OTA_ENABLE_PIPE
+                        CH32BL_CAP_PIPE_4K |
+#endif
+                        CH32BL_CAP_CRC_MAP |
+                        (info.smart_capable ? CH32BL_CAP_SMART_WR : 0U) |
+                        (info.is_ab_swap ? CH32BL_CAP_SWAP_AB : 0U);
     rsp->last_error   = info.last_error;
     rsp->written      = info.written;
+    rsp->reserved[2]  = USB_OTA_BLK_MAX;
 }
 
 static void send_reply(uint32_t total_len, uint8_t next_rx_mode, uint32_t next_blk_len)
 {
     uint32_t key = lock_usb();
     if (usb_configured) {
+#if USB_OTA_ENABLE_PIPE
         if (next_rx_mode == 3U) {
             rx_mode = 3U;
             arm_rx_pipe();
-        } else if (next_rx_mode != 0U) {
+        } else
+#endif
+        if (next_rx_mode != 0U) {
             arm_rx_blk(next_rx_mode, next_blk_len);
         } else {
             arm_rx_cmd();
@@ -193,6 +250,7 @@ static void send_reply(uint32_t total_len, uint8_t next_rx_mode, uint32_t next_b
     unlock_usb(key);
 }
 
+#if USB_OTA_ENABLE_PIPE
 static void handle_pipe_block(void)
 {
     uint32_t key = lock_usb();
@@ -251,6 +309,7 @@ static void handle_pipe_block(void)
     }
     unlock_usb(key);
 }
+#endif
 
 static void handle_blk_payload(void)
 {
@@ -278,9 +337,13 @@ static void handle_blk_payload(void)
             led_notify(1U, (uint8_t)((blk_offset >> 12) & 1U));
         }
     } else {
+#if USB_OTA_ENABLE_ECHO
         if (bl_crc32(blk_buf, blk_len) != blk_expect_crc) {
             status = CH32BL_ERR_CRC;
         }
+#else
+        status = CH32BL_ERR_BAD_CMD;
+#endif
     }
 
     fill_status(&tx_pkt.rsp, cmd, blk_seq, status);
@@ -324,6 +387,7 @@ static void handle_ota_request(void)
                 break;
             }
 
+#if USB_OTA_ENABLE_WRITE_256
             case CH32BL_CMD_WRITE: {
                 uint32_t off = req.arg0;
                 uint32_t len = req.arg1;
@@ -341,6 +405,7 @@ static void handle_ota_request(void)
                 }
                 break;
             }
+#endif
 
             case CH32BL_CMD_BLK_BEGIN: {
                 uint32_t off = req.arg0;
@@ -355,7 +420,7 @@ static void handle_ota_request(void)
                     status = CH32BL_ERR_BAD_ALIGN;
                     break;
                 }
-                if (len == 0U || len > CH32BL_BLK_MAX_BYTES || off > st->expect_size ||
+                if (len == 0U || len > USB_OTA_BLK_MAX || off > st->expect_size ||
                     len > st->expect_size - off) {
                     status = CH32BL_ERR_BAD_RANGE;
                     break;
@@ -372,13 +437,14 @@ static void handle_ota_request(void)
                 break;
             }
 
+#if USB_OTA_ENABLE_PIPE
             case CH32BL_CMD_PIPE_BEGIN: {
                 uint32_t blk_cnt = req.arg0;
                 if (!st->active) {
                     status = CH32BL_ERR_BAD_STATE;
                     break;
                 }
-                if (blk_cnt == 0U || blk_cnt > (st->layout->slot_size / CH32BL_BLK_MAX_BYTES)) {
+                if (blk_cnt == 0U || blk_cnt > (st->layout->slot_size / USB_OTA_BLK_MAX)) {
                     status = CH32BL_ERR_BAD_RANGE;
                     break;
                 }
@@ -393,10 +459,12 @@ static void handle_ota_request(void)
                 status = CH32BL_OK;
                 break;
             }
+#endif
 
+#if USB_OTA_ENABLE_ECHO
             case CH32BL_CMD_ECHO: {
                 uint32_t len = req.arg0;
-                if (len == 0U || len > CH32BL_BLK_MAX_BYTES) {
+                if (len == 0U || len > USB_OTA_BLK_MAX) {
                     status = CH32BL_ERR_BAD_RANGE;
                     break;
                 }
@@ -409,14 +477,19 @@ static void handle_ota_request(void)
                 status = CH32BL_OK;
                 break;
             }
+#endif
 
             case CH32BL_CMD_READ: {
                 uint8_t slot = (uint8_t)((req.arg0 >> 24) & 0xFFU);
                 uint32_t off = req.arg0 & 0x00FFFFFFUL;
                 uint32_t len = req.arg1;
-                status = bl_stage_read(st, slot, off, tx_pkt.data, len);
-                if (status == CH32BL_OK) {
-                    reply_len = sizeof(ch32bl_rsp_t) + len;
+                if (len > USB_OTA_BLK_MAX) {
+                    status = CH32BL_ERR_BAD_RANGE;
+                } else {
+                    status = bl_stage_read(st, slot, off, tx_pkt.data, len);
+                    if (status == CH32BL_OK) {
+                        reply_len = sizeof(ch32bl_rsp_t) + len;
+                    }
                 }
                 break;
             }
@@ -426,17 +499,17 @@ static void handle_ota_request(void)
                 uint32_t start_blk = req.arg0 & 0xFFFFU;
                 uint32_t total_sz = req.arg1;
                 if (blk_sz == 0U) {
-                    blk_sz = CH32BL_BLK_MAX_BYTES;
+                    blk_sz = USB_OTA_BLK_MAX;
                 }
                 uint32_t cnt = 0U;
-                uint32_t max_cnt = CH32BL_BLK_MAX_BYTES / 4U;
-                uint32_t crcs[256]; /* up to 256 blocks (1 MiB at 4 KiB/blk) per reply */
+                uint32_t max_cnt = USB_OTA_BLK_MAX / 4U;
                 if (max_cnt > 256U) {
                     max_cnt = 256U;
                 }
-                status = bl_stage_crc_map(st, blk_sz, start_blk, total_sz, max_cnt, crcs, &cnt);
+                /* Write CRCs directly into aligned tx_pkt.data (zero 1 KiB stack array). */
+                status = bl_stage_crc_map(st, blk_sz, start_blk, total_sz, max_cnt,
+                                          (uint32_t *)(void *)tx_pkt.data, &cnt);
                 if (status == CH32BL_OK) {
-                    memcpy(tx_pkt.data, crcs, cnt * 4U);
                     reply_len = sizeof(ch32bl_rsp_t) + cnt * 4U;
                     extra_r0 = cnt;
                     extra_r1 = blk_sz;
@@ -488,9 +561,11 @@ bool usb_ota_server_init(const usb_ota_cfg_t *cfg)
     usb_configured = usb_hs = usb_rx_armed = usb_tx_busy = 0U;
     usb_rx_ready = usb_blk_ready = usb_reboot_pending = 0U;
     rx_mode = 0U;
+#if USB_OTA_ENABLE_PIPE
     pipe_wr_idx = pipe_rd_idx = 0U;
     pipe_ready[0] = pipe_ready[1] = 0U;
     pipe_rem_rx = pipe_rem_proc = 0U;
+#endif
 
     usbd_desc_register(0, g_cfg.desc);
     usbd_add_interface(0, &bl_intf);
@@ -512,9 +587,12 @@ bool usb_ota_server_is_configured(void)
 
 void usb_ota_server_poll(void)
 {
+#if USB_OTA_ENABLE_PIPE
     if (pipe_ready[pipe_rd_idx] && !usb_tx_busy) {
         handle_pipe_block();
-    } else if (usb_blk_ready && !usb_tx_busy) {
+    } else
+#endif
+    if (usb_blk_ready && !usb_tx_busy) {
         handle_blk_payload();
     } else if (usb_rx_ready && !usb_tx_busy) {
         handle_ota_request();

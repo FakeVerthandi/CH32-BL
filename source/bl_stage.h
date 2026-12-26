@@ -42,6 +42,7 @@ typedef struct bl_stage_info {
     bool backup_valid;
     bool staging_valid;
     bool smart_capable;
+    bool is_ab_swap;
 } bl_stage_info_t;
 
 typedef struct bl_stage {

@@ -1,21 +1,44 @@
 /* Transport-agnostic framed UART / RS485 / serial OTA server backed by CH32-BL/source/bl_stage.c.
  * Shares the exact same bl_stage_t instance, command set, and CRC_MAP resume logic as USB OTA1.
+ *
+ * Compile-time Lite shrink knobs (default matches v1.3):
+ *   UART_OTA_MAX_PAYLOAD (4096): max frame payload (Lite sets 1024 B)
+ *   UART_OTA_SHARED_BUF  (0):    share one half-duplex RX/TX frame buffer (saves ~4 KiB RAM)
+ *   UART_OTA_ENABLE_ECHO (1):    enable CMD_ECHO loopback self-test
  */
 #include "uart_ota_server.h"
 #include "uart_ota_protocol.h"
 
 #include <string.h>
 
+#ifndef UART_OTA_SHARED_BUF
+#define UART_OTA_SHARED_BUF 0
+#endif
+
+#ifndef UART_OTA_ENABLE_ECHO
+#define UART_OTA_ENABLE_ECHO 1
+#endif
+
 static uart_ota_cfg_t g_ucfg;
 
-/* Frame RX parser buffer: header(16) + payload(up to 4096) + crc32(4). */
-static uint8_t g_rx_frame[UART_OTA_HDR_BYTES + UART_OTA_MAX_PAYLOAD + UART_OTA_CRC_BYTES];
+#if UART_OTA_SHARED_BUF
+/* Half-duplex protocol: request payload and response extra data never coexist. */
+static uint8_t g_frame_buf[UART_OTA_HDR_BYTES + CH32BL_USB_RSP_BYTES + UART_OTA_MAX_PAYLOAD + UART_OTA_CRC_BYTES]
+    __attribute__((aligned(4)));
+#define g_rx_frame g_frame_buf
+#define g_tx_frame g_frame_buf
+#else
+/* Frame RX parser buffer: header(16) + payload(up to UART_OTA_MAX_PAYLOAD) + crc32(4). */
+static uint8_t g_rx_frame[UART_OTA_HDR_BYTES + UART_OTA_MAX_PAYLOAD + UART_OTA_CRC_BYTES]
+    __attribute__((aligned(4)));
+/* Response scratch buffer: header(16) + ch32bl_rsp_t(64) + extra + crc32(4). */
+static uint8_t g_tx_frame[UART_OTA_HDR_BYTES + CH32BL_USB_RSP_BYTES + UART_OTA_MAX_PAYLOAD + UART_OTA_CRC_BYTES]
+    __attribute__((aligned(4)));
+#endif
+
 static uint32_t g_rx_pos;
 static uint32_t g_rx_need;
 static uint32_t g_idle_polls;
-
-/* Response scratch buffer: header(16) + ch32bl_rsp_t(64) + extra(up to 4096) + crc32(4). */
-static uint8_t g_tx_frame[UART_OTA_HDR_BYTES + CH32BL_USB_RSP_BYTES + UART_OTA_MAX_PAYLOAD + UART_OTA_CRC_BYTES];
 static bool g_uart_reboot_pending;
 
 static void reset_rx(void)
@@ -44,11 +67,17 @@ static void fill_rsp(ch32bl_rsp_t *rsp, uint8_t cmd, uint16_t seq, uint32_t stat
     rsp->flags        = (info.app_valid ? 2U : 0U) |
                         (info.backup_valid ? 4U : 0U) |
                         (info.staging_valid ? 8U : 0U) |
-                        CH32BL_CAP_BLK_4K | CH32BL_CAP_READBACK | CH32BL_CAP_ECHO |
+                        ((UART_OTA_MAX_PAYLOAD >= CH32BL_BLK_MAX_BYTES) ? CH32BL_CAP_BLK_4K : 0U) |
+                        CH32BL_CAP_READBACK |
+#if UART_OTA_ENABLE_ECHO
+                        CH32BL_CAP_ECHO |
+#endif
                         CH32BL_CAP_CRC_MAP |
-                        (info.smart_capable ? CH32BL_CAP_SMART_WR : 0U);
+                        (info.smart_capable ? CH32BL_CAP_SMART_WR : 0U) |
+                        (info.is_ab_swap ? CH32BL_CAP_SWAP_AB : 0U);
     rsp->last_error   = info.last_error;
     rsp->written      = info.written;
+    rsp->reserved[2]  = UART_OTA_MAX_PAYLOAD;
 }
 
 static void send_frame(uint8_t cmd, uint16_t seq, uint32_t status,
@@ -121,6 +150,7 @@ static void handle_frame(void)
                 break;
             }
 
+#if UART_OTA_ENABLE_ECHO
             case CH32BL_CMD_ECHO: {
                 uint32_t c = bl_crc32(payload, hdr.payload_len);
                 if (hdr.arg1 != 0U && c != hdr.arg1) {
@@ -132,6 +162,7 @@ static void handle_frame(void)
                 r1 = hdr.payload_len;
                 break;
             }
+#endif
 
             case CH32BL_CMD_READ: {
                 uint8_t slot = (uint8_t)((hdr.arg0 >> 24) & 0xFFU);
@@ -153,17 +184,17 @@ static void handle_frame(void)
                 uint32_t start_blk = hdr.arg0 & 0xFFFFU;
                 uint32_t total_sz = hdr.arg1;
                 if (blk_sz == 0U) {
-                    blk_sz = CH32BL_BLK_MAX_BYTES;
+                    blk_sz = UART_OTA_MAX_PAYLOAD;
                 }
                 uint32_t cnt = 0U;
                 uint32_t max_cnt = UART_OTA_MAX_PAYLOAD / 4U;
-                uint32_t crcs[256];
                 if (max_cnt > 256U) {
                     max_cnt = 256U;
                 }
-                status = bl_stage_crc_map(st, blk_sz, start_blk, total_sz, max_cnt, crcs, &cnt);
+                /* tx_extra is 4-byte aligned (offset 80 into 4-byte aligned buffer). */
+                status = bl_stage_crc_map(st, blk_sz, start_blk, total_sz, max_cnt,
+                                          (uint32_t *)(void *)tx_extra, &cnt);
                 if (status == CH32BL_OK) {
-                    memcpy(tx_extra, crcs, cnt * 4U);
                     extra_len = cnt * 4U;
                     r0 = cnt;
                     r1 = blk_sz;

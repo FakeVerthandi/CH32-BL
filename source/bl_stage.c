@@ -74,16 +74,33 @@ bool bl_stage_smart_capable(const bl_stage_t *st)
     return eu > 0U && eu <= STAGE_MAX_CHUNK && ((eu & (eu - 1U)) == 0U);
 }
 
+static bool is_ab_shared_slot(const bl_layout_t *L)
+{
+    return L->staging_base == L->backup_base;
+}
+
 void bl_stage_refresh(bl_stage_t *st)
 {
     bl_image_header_t ah, bh, sh;
     st->meta_valid = bl_meta_load(st->layout, st->port, &st->meta);
     st->app_valid = bl_image_valid(st->layout, st->port, st->layout->app_base, &ah);
-    st->backup_valid = bl_image_valid(st->layout, st->port, st->layout->backup_base, &bh);
     st->staging_valid = bl_image_valid(st->layout, st->port, st->layout->staging_base, &sh);
+
+    if (is_ab_shared_slot(st->layout)) {
+        /* In A/B Swap mode Slot B holds STAGING or BACKUP; only report backup_valid
+         * when Slot B still matches the persisted backup record in META. */
+        st->backup_valid = st->staging_valid && st->meta_valid &&
+                           st->meta.backup_size != 0U &&
+                           sh.image_size == st->meta.backup_size &&
+                           sh.image_crc32 == st->meta.backup_crc32;
+        st->backup_crc32 = st->backup_valid ? sh.image_crc32 : 0U;
+    } else {
+        st->backup_valid = bl_image_valid(st->layout, st->port, st->layout->backup_base, &bh);
+        st->backup_crc32 = st->backup_valid ? bh.image_crc32 : 0U;
+    }
+
     st->app_crc32 = st->app_valid ? ah.image_crc32 : 0U;
     st->app_size = st->app_valid ? ah.image_size : 0U;
-    st->backup_crc32 = st->backup_valid ? bh.image_crc32 : 0U;
 }
 
 void bl_stage_init(bl_stage_t *st, const bl_layout_t *layout, const bl_port_ops_t *port)
@@ -108,6 +125,7 @@ void bl_stage_get_info(const bl_stage_t *st, bl_stage_info_t *out)
     out->backup_valid = st->backup_valid;
     out->staging_valid = st->staging_valid;
     out->smart_capable = bl_stage_smart_capable(st);
+    out->is_ab_swap = is_ab_shared_slot(st->layout);
 }
 
 uint32_t bl_stage_begin(bl_stage_t *st, uint32_t image_size, uint32_t expect_crc32, bool smart)
@@ -164,8 +182,30 @@ uint32_t bl_stage_write(bl_stage_t *st, uint32_t offset, const uint8_t *data, ui
     }
 
     uint32_t dst_addr = L->staging_base + offset;
-    if (st->smart && (offset & (eu - 1U)) == 0U && len <= eu) {
-        if (flash_range_equal(st->port, dst_addr, data, len)) {
+    if (st->smart && (offset & (eu - 1U)) == 0U) {
+        /* Handle chunks spanning one or multiple physical erase pages (e.g. 4 KiB
+         * transfer chunk over 1 KiB or 2 KiB pages): skip unchanged pages and erase
+         * only dirty pages on demand. */
+        bool all_skipped = true;
+        for (uint32_t sub = 0U; sub < len; sub += eu) {
+            uint32_t seg = (len - sub < eu) ? (len - sub) : eu;
+            uint32_t seg_addr = dst_addr + sub;
+            const uint8_t *seg_data = data + sub;
+
+            if (flash_range_equal(st->port, seg_addr, seg_data, seg)) {
+                continue;
+            }
+            all_skipped = false;
+            if (!flash_range_is_erased(L, st->port, seg_addr, eu)) {
+                if (!st->port->flash_erase(seg_addr, eu)) {
+                    return BL_STAGE_ERR_FLASH;
+                }
+            }
+            if (!st->port->flash_write(seg_addr, seg_data, seg)) {
+                return BL_STAGE_ERR_FLASH;
+            }
+        }
+        if (all_skipped) {
             if (skipped_out) {
                 *skipped_out = true;
             }
@@ -174,15 +214,10 @@ uint32_t bl_stage_write(bl_stage_t *st, uint32_t offset, const uint8_t *data, ui
             }
             return BL_STAGE_OK;
         }
-        if (!flash_range_is_erased(L, st->port, dst_addr, eu)) {
-            if (!st->port->flash_erase(dst_addr, eu)) {
-                return BL_STAGE_ERR_FLASH;
-            }
+    } else {
+        if (!st->port->flash_write(dst_addr, data, len)) {
+            return BL_STAGE_ERR_FLASH;
         }
-    }
-
-    if (!st->port->flash_write(dst_addr, data, len)) {
-        return BL_STAGE_ERR_FLASH;
     }
 
     uint32_t flash_crc = 0U;
@@ -299,6 +334,14 @@ uint32_t bl_stage_rollback(bl_stage_t *st)
     bl_image_header_t bh;
     if (!bl_image_valid(L, st->port, L->backup_base, &bh)) {
         return BL_STAGE_ERR_NO_BACKUP;
+    }
+    if (is_ab_shared_slot(L)) {
+        /* Guard against rolling back a freshly staged (uncommitted) image in Slot B. */
+        if (!st->meta_valid || st->meta.backup_size == 0U ||
+            bh.image_size != st->meta.backup_size ||
+            bh.image_crc32 != st->meta.backup_crc32) {
+            return BL_STAGE_ERR_NO_BACKUP;
+        }
     }
 
     bl_meta_t next = st->meta_valid ? st->meta : (bl_meta_t){0};

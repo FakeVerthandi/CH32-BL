@@ -40,6 +40,7 @@ enum ch32bl_state {
 #define CH32BL_CAP_PIPE_4K     (1U << 7)
 #define CH32BL_CAP_SMART_WR    (1U << 8)
 #define CH32BL_CAP_CRC_MAP     (1U << 9)
+#define CH32BL_CAP_SWAP_AB     (1U << 10)
 
 typedef struct __attribute__((packed, aligned(4))) {
     uint32_t magic; uint16_t cmd; uint16_t seq; uint32_t arg0; uint32_t arg1;

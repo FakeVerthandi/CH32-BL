@@ -91,7 +91,10 @@ int usb_dc_init(uint8_t busid)
     /* Set interrupt mask */
     USB->CNTR = (uint16_t)winterruptmask;
 
-#if !defined(GD32F30X_HD) && !defined(GD32F30X_XD)
+#if !defined(GD32F30X_HD) && !defined(GD32F30X_XD) && \
+    !defined(STM32F10X_LD) && !defined(STM32F10X_MD) && \
+    !defined(STM32F10X_HD) && !defined(STM32F10X_XL) && \
+    !defined(CH32BL_FSDEV_NO_BCDR)
     /* Enabling DP Pull-UP bit to Connect internal PU resistor on USB DP line */
     USB->BCDR |= (uint16_t)USB_BCDR_DPPU;
 #endif
@@ -458,8 +461,11 @@ void USBD_IRQHandler(uint8_t busid)
         USB->ISTR &= (uint16_t)(~USB_ISTR_WKUP);
     }
     if (wIstr & USB_ISTR_SUSP) {
-#if defined(GD32F30X_HD) || defined(GD32F30X_XD)
-        /* GD32F30x USBD: FRES does not assert ISTR_RESET; simply clear SUSP and stay awake in BL. */
+#if defined(GD32F30X_HD) || defined(GD32F30X_XD) || \
+    defined(STM32F10X_LD) || defined(STM32F10X_MD) || \
+    defined(STM32F10X_HD) || defined(STM32F10X_XL) || \
+    defined(CH32BL_FSDEV_NO_BCDR)
+        /* STM32F10x / GD32F30x USBD: FRES does not assert ISTR_RESET; simply clear SUSP and stay awake in BL. */
         USB->ISTR &= (uint16_t)(~USB_ISTR_SUSP);
 #else
         /* WA: To Clear Wakeup flag if raised with suspend signal */

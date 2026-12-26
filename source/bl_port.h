@@ -19,6 +19,10 @@ typedef struct bl_layout {
     uint32_t meta_erase_bytes;   /* Zero uses erase_sector_bytes. */
     uint32_t erased_word;
     uint8_t trial_max_tries;
+
+    /* Optional A/B + Scratch Swap parameters (zero on 3-slot platforms). */
+    uint32_t scratch_base;
+    uint32_t scratch_size;       /* Swap step in bytes; must be a multiple of erase_sector_bytes. */
 } bl_layout_t;
 
 typedef struct bl_port_ops {
